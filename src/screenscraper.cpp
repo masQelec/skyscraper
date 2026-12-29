@@ -467,7 +467,7 @@ void ScreenScraper::getBackcover(GameEntry &game) {
 
 void ScreenScraper::getScreenshot(GameEntry &game) {
     QString url = getJsonText(jsonObj["medias"].toArray(), REGION,
-                              QList<QString>({"ss", "sstitle"}));
+                              QList<QString>({"ss"}));
     game.screenshotData = downloadImageWithRetry(url);
 }
 
@@ -478,6 +478,9 @@ void ScreenScraper::getWheel(GameEntry &game) {
 }
 
 void ScreenScraper::getMarquee(GameEntry &game) {
+    if (!game.wheelData.isEmpty()) {
+        return;
+    }
     QString url = getJsonText(jsonObj["medias"].toArray(), REGION,
                               QList<QString>({"screenmarquee"}));
     game.marqueeData = downloadImageWithRetry(url);

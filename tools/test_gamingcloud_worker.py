@@ -1,0 +1,96 @@
+import importlib.util
+import os
+from pathlib import Path
+import sqlite3
+import tempfile
+import unittest
+
+spec=importlib.util.spec_from_file_location('worker',Path(__file__).with_name('gamingcloud-worker.py'))
+w=importlib.util.module_from_spec(spec); spec.loader.exec_module(w)
+
+
+class WorkerTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
+        self.root=Path(self.tmp.name); self.p='roms/gba/Pokemon (ESP).gba'; self.rom=self.root/'gba'/'Pokemon (ESP).gba'; self.rom.parent.mkdir(); self.rom.write_bytes(b'fixture')
+        self.rev=w.revision(self.root,self.p)[0]; self.id='gc-'+w.digest((w.LIBRARY+'\0'+self.p).encode())[:32]
+        self.m={'library':w.LIBRARY,'generation':'a'*64,'games':{self.p:{'gc_id':self.id,'resource_revision':self.rev}}}
+        self.db=sqlite3.connect(':memory:'); self.addCleanup(self.db.close)
+        self.db.execute('CREATE TABLE jobs(gc_id TEXT PRIMARY KEY,path TEXT UNIQUE,platform TEXT,resource_revision TEXT,generation TEXT,processed_revision TEXT,status TEXT,attempts INTEGER DEFAULT 0,last_error TEXT,updated_at INTEGER)')
+        self.db.execute('INSERT INTO jobs(gc_id,path,platform,resource_revision,generation,status) VALUES(?,?,?,?,?,?)',(self.id,self.p,'gba',self.rev,self.m['generation'],'NEW')); self.db.commit(); w.init_db(self.db)
+
+    def delivery(self,complete=True,wrong_revision=False):
+        group=self.root/'run'; group.mkdir(); out=group/'c13'; out.mkdir(); w.save(group/'mapping-after.json',self.m)
+        raw=b'fixture-image'; imsha=w.digest(raw); image={'sha256':imsha,'bytes':len(raw),'type':'image/webp'}
+        meta={'title':'Fixture','description':'Descripción','release_date':'2005-10-21','developer':'X','publisher':'Y','genre':'RPG','players':1,'rating':0.9}
+        if not complete: del meta['release_date']
+        doc={'schema':2,'library':w.LIBRARY,'inventory_generation':self.m['generation'],'games':{self.id:{'resource_revision':'0'*64 if wrong_revision else self.rev,'metadata':meta,'images':{r:image for r in w.ROLES}}}}
+        sha=w.digest(w.encode(doc)); batch=out/sha; obj=batch/'gaming/media/sha256'/imsha[:2]/imsha; obj.parent.mkdir(parents=True); obj.write_bytes(raw); w.save(batch/'editorial.json',doc)
+        w.save(out/'report.json',{'generation':self.m['generation'],'matched':1,'unmatched':[],'batches':[{'sha256':sha,'games':1}],'published':False})
+        return group,obj
+
+    def test_revision_exact_and_change(self):
+        st=self.rom.stat(); self.assertEqual(self.rev,w.digest(w.encode([self.p,st.st_size,st.st_mtime_ns])))
+        self.rom.write_bytes(b'different'); self.assertNotEqual(w.revision(self.root,self.p)[0],self.rev)
+
+    def test_symlink_rejected(self):
+        other=self.root/'other'; other.write_bytes(b'x'); self.rom.unlink(); self.rom.symlink_to(other)
+        with self.assertRaises(ValueError): w.revision(self.root,self.p)
+
+    def test_mapping_identity(self):
+        self.assertEqual(w.mapping_check(self.m),self.m)
+        self.m['games'][self.p]['gc_id']='gc-'+'0'*32
+        with self.assertRaises(ValueError): w.mapping_check(self.m)
+
+    def test_valid_receipt_recovery_and_no_requery(self):
+        folder,_=self.delivery(); rows=w.validate_delivery(folder/'c13',self.m,[self.p]); self.assertEqual(rows[self.id]['status'],'READY')
+        rec={'policy':'p','selected':[self.p],'rows':rows}; w.save(folder/'receipt.json',rec)
+        for _ in range(2): w.apply_receipt(self.db,folder,rec,self.m,'p')
+        self.assertEqual(self.db.execute('SELECT status,processed_revision FROM jobs').fetchone(),('READY',self.rev))
+        self.assertEqual(w.choose(self.db,'gba',10,3,'p'),[])
+        self.assertEqual(len(w.choose(self.db,'gba',10,3,'different')),0)
+
+    def test_partial_not_requeried(self):
+        folder,_=self.delivery(False); rows=w.validate_delivery(folder/'c13',self.m,[self.p]); self.assertEqual(rows[self.id]['missing'],['release_date'])
+        w.apply_receipt(self.db,folder,{'policy':'p','selected':[self.p],'rows':rows},self.m,'p')
+        self.assertEqual(self.db.execute('SELECT status FROM jobs').fetchone()[0],'READY'); self.assertFalse(w.choose(self.db,'gba',10,3,'p'))
+
+    def test_legacy_receipt_migration(self):
+        folder,_=self.delivery(False)
+        rows=w.validate_delivery(folder/'c13',self.m,[self.p],legacy=True)
+        self.assertEqual(rows[self.id]['status'],'INCOMPLETE')
+        rec={'policy':'old','selected':[self.p],'rows':rows}
+        w.apply_receipt(self.db,folder,rec,self.m,'new',legacy_policy='old')
+        self.assertEqual(self.db.execute('SELECT status FROM jobs').fetchone()[0],'READY')
+        self.assertFalse(w.choose(self.db,None,10,3,'new'))
+
+    def test_corrupted_object_rejected(self):
+        folder,obj=self.delivery(); obj.write_bytes(b'bad')
+        with self.assertRaises(ValueError): w.validate_delivery(folder/'c13',self.m,[self.p])
+
+    def test_stale_batch_revision_rejected(self):
+        folder,_=self.delivery(wrong_revision=True)
+        with self.assertRaises(ValueError): w.validate_delivery(folder/'c13',self.m,[self.p])
+
+    def test_current_revision_changed_not_promoted(self):
+        folder,_=self.delivery(); rows=w.validate_delivery(folder/'c13',self.m,[self.p]); rec={'policy':'p','selected':[self.p],'rows':rows}
+        newer={**self.m,'generation':'b'*64,'games':{self.p:{'gc_id':self.id,'resource_revision':'b'*64}}}
+        w.apply_receipt(self.db,folder,rec,newer,'p')
+        self.assertEqual(self.db.execute('SELECT status FROM jobs').fetchone()[0],'NEW')
+
+    def test_unselected_game_rejected(self):
+        folder,_=self.delivery()
+        with self.assertRaises(ValueError): w.validate_delivery(folder/'c13',self.m,[])
+
+    def test_attempt_limit(self):
+        self.db.execute('UPDATE jobs SET attempts=3')
+        self.assertFalse(w.choose(self.db,None,10,3,'p'))
+
+    def test_config_extras_and_credentials(self):
+        path=self.root/'config.ini'; path.write_text('[main]\nlang=es\nlangPrios=es,en\nregionPrios=sp,eu,wor,us,jp\nregionFromFilename=off\ncacheCovers=true\ncacheScreenshots=true\ncacheWheels=true\ncacheTextures=false\nvideos=false\nmanuals=false\nfanarts=false\n[screenscraper]\nuserCreds=secret\n'); path.chmod(0o600)
+        a=w.inspect_config(path); path.write_text(path.read_text().replace('secret','changed-secret')); self.assertEqual(a,w.inspect_config(path))
+        path.write_text(path.read_text()+'videos=true\n');
+        with self.assertRaises(ValueError): w.inspect_config(path)
+
+
+if __name__=='__main__': unittest.main()
