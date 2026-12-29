@@ -94,3 +94,16 @@ class WorkerTests(unittest.TestCase):
 
 
 if __name__=='__main__': unittest.main()
+
+class UbuntuMappingTests(unittest.TestCase):
+    def test_exact_pinned_mapping(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path=Path(temp)/"mapping.json"; dest=Path(temp)/"next.json"
+            row="roms/gba/Fixture.gba"
+            m={"library":w.LIBRARY,"generation":"a"*64,"games":{row:{
+                "gc_id":"gc-"+w.digest((w.LIBRARY+"\0"+row).encode())[:32],"resource_revision":"b"*64}}}
+            path.write_bytes(w.encode(m)); path.chmod(0o600)
+            self.assertEqual(w.ubuntu_mapping(path,w.file_sha(path),dest),m)
+            with self.assertRaises(ValueError): w.ubuntu_mapping(path,"0"*64,dest)
+            path.chmod(0o644)
+            with self.assertRaises(ValueError): w.ubuntu_mapping(path,w.file_sha(path),dest)

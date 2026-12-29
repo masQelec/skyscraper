@@ -110,6 +110,23 @@ def fetch(master, dest, lockfd):
     return m
 
 
+def ubuntu_mapping(path, expected, dest):
+    """Pinned, local Manager output; does not contact MASTER."""
+    require(SHA.fullmatch(expected or ''), 'Mapping SHA required')
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    with os.fdopen(fd,'rb') as f:
+        info=os.fstat(f.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_uid==os.geteuid()
+                and info.st_mode & 0o077==0 and 0<info.st_size<=32*1024**2,
+                'Unsafe Ubuntu mapping')
+        raw=f.read(32*1024**2+1)
+    require(digest(raw)==expected,'Ubuntu mapping changed')
+    m=mapping_check(json.loads(raw))
+    require(encode(m)==raw,'Mapping not canonical')
+    save(dest,m)
+    return m
+
+
 def revision(root,p):
     # Signed revision is based on logical path, byte count and nanosecond mtime.
     f=root.joinpath(*PurePosixPath(p).parts[1:]); device=root.stat().st_dev
@@ -131,7 +148,7 @@ def private_dir(path):
 def run(cmd, log, lockfd, timeout=1800):
     # Never echo command/config contents or provider logs, which may contain secrets.
     with log.open('wb') as f:
-        proc=subprocess.Popen([str(x) for x in cmd],stdout=f,stderr=subprocess.STDOUT,pass_fds=(lockfd,))
+        proc=subprocess.Popen([str(x) for x in cmd],stdout=f,stderr=subprocess.STDOUT,pass_fds=lockfd if isinstance(lockfd,tuple) else (lockfd,))
         try: rc=proc.wait(timeout=timeout)
         except BaseException:
             proc.terminate()
@@ -312,6 +329,7 @@ def main():
     home=Path.home(); p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--base',type=Path,default=home/'GitHub/gamingcloud-scraper/skyscraper'); p.add_argument('--rom-root',type=Path,default=home/'GamingCloud/roms')
     p.add_argument('--emu',type=Path,default=home/'GitHub/EmuELEC-Addon'); p.add_argument('--master',default='root@192.168.1.102')
+    p.add_argument('--ubuntu-mapping',type=Path); p.add_argument('--mapping-sha256')
     p.add_argument('--retry-unmatched',action='store_true')
     p.add_argument('--dry-run',action='store_true')
     p.add_argument('--platform'); p.add_argument('--limit',type=int,default=3); p.add_argument('--group-size',type=int,default=10)
@@ -342,6 +360,9 @@ def main():
             print('DATABASE_WRITE=NO')
             print('SCREENSCRAPER_REQUESTS=0')
         return
+    require(bool(a.ubuntu_mapping)==bool(a.mapping_sha256),'Provide mapping and SHA together')
+    require(a.ubuntu_mapping is not None,'Ubuntu Manager mapping required; MASTER is a consumer')
+    require(os.statvfs(root).f_flag & os.ST_RDONLY,'GamingCloud must be read-only for scraping')
     conf=inspect_config(config); here=Path(__file__).resolve().parent
     planner=here/'gamingcloud-planner.py'; adapter=module(here/'prepare-skyscraper-editorial.py','r26_adapter')
     exporter=a.emu/'tools/prepare-retrobat-editorial.py'
@@ -359,12 +380,23 @@ def main():
         require(match and meaning in match.group(0).lower(),'Unverified CLI option '+flag)
     state=base/'state'; runs=state/'worker-runs'; private_dir(runs)
     lockfd=os.open(state/'worker.lock',os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
+    manager_fd=None
     try:
+        # Same fixed lease as the Manager's importer.
+        lease=home/'.config/masqelec/gaming-producer/qualification/import.lock'
+        manager_fd=os.open(lease,os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW,0o600)
+        info=os.fstat(manager_fd)
+        require(stat.S_ISREG(info.st_mode) and info.st_uid==os.geteuid()
+                and stat.S_IMODE(info.st_mode)==0o600 and info.st_nlink==1,'Unsafe Manager lease')
+        fcntl.flock(manager_fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
         fcntl.flock(lockfd,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        def current(dest): return fetch(a.master,dest,lockfd)
+        def current(dest):
+            require(os.path.ismount(root.parent) and os.statvfs(root).f_flag & os.ST_RDONLY,
+                    'GamingCloud mount changed')
+            return ubuntu_mapping(a.ubuntu_mapping,a.mapping_sha256,dest)
         def reconcile(mpath):
             # Reuse the already validated N10-A planner rather than duplicating reconciliation.
-            run([sys.executable,planner,'--mapping',mpath,'--database',state/'editorial.sqlite3'],runs/'planner.log',lockfd,90)
+            run([sys.executable,planner,'--mapping',mpath,'--database',state/'editorial.sqlite3'],runs/'planner.log',(lockfd,manager_fd),90)
         initial=runs/'mapping-current.json'; mapping=current(initial); reconcile(initial)
         db=sqlite3.connect(state/'editorial.sqlite3'); init_db(db)
         with db:
@@ -401,7 +433,7 @@ def main():
                 for d in (cache,gamelists,media): private_dir(d)
                 log=folder/'scrape.log'
                 print(f'SCRAPING={platform} GAMES={len(paths)} WORK={folder}',flush=True)
-                run([a.binary,'-c',config,'-p',platform,'-s','screenscraper','-i',root/platform,'-d',cache,'-g',gamelists,'-o',media,'-t','1',*[root.joinpath(*PurePosixPath(path).parts[1:]) for path in paths]],log,lockfd)
+                run([a.binary,'-c',config,'-p',platform,'-s','screenscraper','-i',root/platform,'-d',cache,'-g',gamelists,'-o',media,'-t','1',*[root.joinpath(*PurePosixPath(path).parts[1:]) for path in paths]],log,(lockfd,manager_fd))
                 after=current(folder/'mapping-after.json')
                 for identity,path,_,rev in eligible:
                     require(after['games'].get(path)==before['games'][path] and revision(root,path)==(rev,stamps[path]),'ROM or catalogue changed during scrape: '+path)
@@ -449,7 +481,7 @@ def main():
                 # but retain the authentic catalogue generation.
                 subset={**after,'games':{k:after['games'][k] for k in idx['games']}}
                 save(folder/'mapping-export.json',subset)
-                run([sys.executable,exporter,'--editorial',editorial,'--mapping',folder/'mapping-export.json','--output',folder/'c13'],folder/'export.log',lockfd,180)
+                run([sys.executable,exporter,'--editorial',editorial,'--mapping',folder/'mapping-export.json','--output',folder/'c13'],folder/'export.log',(lockfd,manager_fd),180)
                 rows=validate_delivery(folder/'c13',after,paths)
                 require(set(rows)=={after['games'][k]['gc_id'] for k in idx['games']},'C13 omitted game')
                 # Flush artifacts before the durable receipt can certify them.
@@ -483,7 +515,9 @@ def main():
         ok=bool(done) and not failed
         if not done and not failed and not selected: print('NO_ELIGIBLE_JOBS=YES')
         print('R26N10_CDE='+('PASS' if ok else 'REVIEW')); return 0 if ok else 2
-    finally: os.close(lockfd)
+    finally:
+        if manager_fd is not None: os.close(manager_fd)
+        os.close(lockfd)
 
 
 if __name__=='__main__':
