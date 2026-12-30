@@ -29,6 +29,14 @@ class WorkerTests(unittest.TestCase):
         w.save(out/'report.json',{'generation':self.m['generation'],'matched':1,'unmatched':[],'batches':[{'sha256':sha,'games':1}],'published':False})
         return group,obj
 
+    def test_new_only_never_requeries_processed_or_attempted(self):
+        for i,state,attempt in [(1,"READY",0),(2,"INCOMPLETE",0),(3,"CHANGED",0),(4,"NEW",1),(5,"NEW",0)]:
+            self.db.execute("INSERT INTO jobs(gc_id,path,platform,resource_revision,generation,status,attempts) VALUES(?,?,?,?,?,?,?)",
+                ("id"+str(i),"roms/gba/path"+str(i)+".gba","gba",self.rev,self.m["generation"],state,attempt))
+        selected=w.choose(self.db,None,20,3,"p",new_only=True)
+        self.assertEqual({row[0] for row in selected},{self.id,"id5"})
+        self.assertEqual([row[0] for row in w.choose(self.db,None,1,3,"p",new_only=True,eligible_ids={"id5"})],["id5"])
+
     def test_revision_exact_and_change(self):
         st=self.rom.stat(); self.assertEqual(self.rev,w.digest(w.encode([self.p,st.st_size,st.st_mtime_ns])))
         self.rom.write_bytes(b'different'); self.assertNotEqual(w.revision(self.root,self.p)[0],self.rev)
