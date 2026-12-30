@@ -29,6 +29,28 @@ class WorkerTests(unittest.TestCase):
         w.save(out/'report.json',{'generation':self.m['generation'],'matched':1,'unmatched':[],'batches':[{'sha256':sha,'games':1}],'published':False})
         return group,obj
 
+    def test_new_only_never_requeries_processed_or_attempted(self):
+        for i,state,attempt in [(1,"READY",0),(2,"INCOMPLETE",0),(3,"CHANGED",0),(4,"NEW",1),(5,"NEW",0)]:
+            self.db.execute("INSERT INTO jobs(gc_id,path,platform,resource_revision,generation,status,attempts) VALUES(?,?,?,?,?,?,?)",
+                ("id"+str(i),"roms/gba/path"+str(i)+".gba","gba",self.rev,self.m["generation"],state,attempt))
+        selected=w.choose(self.db,None,20,3,"p",new_only=True)
+        self.assertEqual({row[0] for row in selected},{self.id,"id5"})
+        self.assertEqual([row[0] for row in w.choose(self.db,None,1,3,"p",new_only=True,eligible_ids={"id5"})],["id5"])
+
+    def test_mount_identity_accepts_rw_and_ro_and_rejects_replacement(self):
+        from unittest.mock import patch
+        root=self.root/'gba'
+        def record(mid,mode):
+            return f"{mid} 1 0:42 / {self.root} {mode} - fuse.rc remote {mode}\n"
+        with patch.object(w.os.path,'ismount',return_value=True), patch.object(Path,'read_text',return_value=record(40,'rw')):
+            first=w.mount_identity(root)
+        with patch.object(w.os.path,'ismount',return_value=True), patch.object(Path,'read_text',return_value=record(40,'ro')):
+            self.assertEqual(first,w.mount_identity(root))
+        with patch.object(w.os.path,'ismount',return_value=True), patch.object(Path,'read_text',return_value=record(41,'rw')):
+            self.assertNotEqual(first,w.mount_identity(root))
+        with patch.object(w.os.path,'ismount',return_value=False):
+            with self.assertRaises(ValueError): w.mount_identity(root)
+
     def test_revision_exact_and_change(self):
         st=self.rom.stat(); self.assertEqual(self.rev,w.digest(w.encode([self.p,st.st_size,st.st_mtime_ns])))
         self.rom.write_bytes(b'different'); self.assertNotEqual(w.revision(self.root,self.p)[0],self.rev)
@@ -94,3 +116,16 @@ class WorkerTests(unittest.TestCase):
 
 
 if __name__=='__main__': unittest.main()
+
+class UbuntuMappingTests(unittest.TestCase):
+    def test_exact_pinned_mapping(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path=Path(temp)/"mapping.json"; dest=Path(temp)/"next.json"
+            row="roms/gba/Fixture.gba"
+            m={"library":w.LIBRARY,"generation":"a"*64,"games":{row:{
+                "gc_id":"gc-"+w.digest((w.LIBRARY+"\0"+row).encode())[:32],"resource_revision":"b"*64}}}
+            path.write_bytes(w.encode(m)); path.chmod(0o600)
+            self.assertEqual(w.ubuntu_mapping(path,w.file_sha(path),dest),m)
+            with self.assertRaises(ValueError): w.ubuntu_mapping(path,"0"*64,dest)
+            path.chmod(0o644)
+            with self.assertRaises(ValueError): w.ubuntu_mapping(path,w.file_sha(path),dest)

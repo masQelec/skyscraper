@@ -110,6 +110,23 @@ def fetch(master, dest, lockfd):
     return m
 
 
+def ubuntu_mapping(path, expected, dest):
+    """Pinned, local Manager output; does not contact MASTER."""
+    require(SHA.fullmatch(expected or ''), 'Mapping SHA required')
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    with os.fdopen(fd,'rb') as f:
+        info=os.fstat(f.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_uid==os.geteuid()
+                and info.st_mode & 0o077==0 and 0<info.st_size<=32*1024**2,
+                'Unsafe Ubuntu mapping')
+        raw=f.read(32*1024**2+1)
+    require(digest(raw)==expected,'Ubuntu mapping changed')
+    m=mapping_check(json.loads(raw))
+    require(encode(m)==raw,'Mapping not canonical')
+    save(dest,m)
+    return m
+
+
 def revision(root,p):
     # Signed revision is based on logical path, byte count and nanosecond mtime.
     f=root.joinpath(*PurePosixPath(p).parts[1:]); device=root.stat().st_dev
@@ -131,7 +148,7 @@ def private_dir(path):
 def run(cmd, log, lockfd, timeout=1800):
     # Never echo command/config contents or provider logs, which may contain secrets.
     with log.open('wb') as f:
-        proc=subprocess.Popen([str(x) for x in cmd],stdout=f,stderr=subprocess.STDOUT,pass_fds=(lockfd,))
+        proc=subprocess.Popen([str(x) for x in cmd],stdout=f,stderr=subprocess.STDOUT,pass_fds=lockfd if isinstance(lockfd,tuple) else (lockfd,))
         try: rc=proc.wait(timeout=timeout)
         except BaseException:
             proc.terminate()
@@ -289,36 +306,66 @@ def apply_receipt(db, folder, receipt, mapping, policy, *, legacy_policy=None):
     return rows
 
 
-def choose(db,platform,limit,max_attempts,policy,*,retry_unmatched=False):
+def choose(db,platform,limit,max_attempts,policy,*,retry_unmatched=False,new_only=False,eligible_ids=None):
     # Incomplete but valid and retained receipts are not repeatedly scraped.
     # A changed policy or revision invalidates the reuse fence.
     sql='''SELECT j.gc_id,j.path,j.platform,j.resource_revision FROM jobs j
            LEFT JOIN worker_receipts w ON w.gc_id=j.gc_id AND w.resource_revision=j.resource_revision AND w.policy=?
            WHERE j.status NOT IN ('REMOVED','READY') AND w.gc_id IS NULL AND j.attempts<?'''
     args=[policy,max_attempts]
+    if new_only:
+        sql+=" AND j.status='NEW' AND j.attempts=0"
     if retry_unmatched:
         sql+=" AND j.status='INCOMPLETE' AND j.last_error IN ('NOT_FOUND_OR_UNMATCHED','NO_VALID_EDITORIAL_RECORDS','GROUP_INTERRUPTED_OR_UNVERIFIED')"
     if platform: sql+=' AND j.platform=?'; args.append(platform)
     sql+=' ORDER BY j.platform,j.path'
     rows=[]
     for r in db.execute(sql,args):
+        if eligible_ids is not None and r[0] not in eligible_ids: continue
         if r[2] in EXCLUDED or not PLATFORM.fullmatch(r[2]) or not r[1].startswith('roms/'+r[2]+'/'): continue
         rows.append(r)
         if len(rows)>=limit: break
     return rows
 
 
+def mount_identity(root):
+    mount=root.parent
+    require(os.path.ismount(mount),'GamingCloud mount absent (no fallback to ordinary local directory)')
+    # On Linux the mount ID changes on replacement, even for the same path.
+    target=str(mount)
+    def decode(value):
+        return re.sub(r"\\([0-7]{3})",lambda m:chr(int(m.group(1),8)),value)
+    records=[line.split(" - ",1)[0].split() for line in Path("/proc/self/mountinfo").read_text().splitlines()]
+    matching=[row for row in records if decode(row[4])==target]
+    require(len(matching)==1,'GamingCloud mount ambiguous')
+    info=root.stat()
+    return matching[0][0],info.st_dev,info.st_ino
+
+
 def main():
     home=Path.home(); p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--base',type=Path,default=home/'GitHub/gamingcloud-scraper/skyscraper'); p.add_argument('--rom-root',type=Path,default=home/'GamingCloud/roms')
     p.add_argument('--emu',type=Path,default=home/'GitHub/EmuELEC-Addon'); p.add_argument('--master',default='root@192.168.1.102')
+    p.add_argument('--ubuntu-mapping',type=Path); p.add_argument('--mapping-sha256')
     p.add_argument('--retry-unmatched',action='store_true')
+    p.add_argument('--new-only',action='store_true')
+    p.add_argument('--eligible-new',type=Path)
+    p.add_argument('--eligible-sha256')
     p.add_argument('--dry-run',action='store_true')
     p.add_argument('--platform'); p.add_argument('--limit',type=int,default=3); p.add_argument('--group-size',type=int,default=10)
     p.add_argument('--max-attempts',type=int,default=3); p.add_argument('--min-requests',type=int,default=200)
     p.add_argument('--binary',type=Path,default=Path('/usr/local/bin/Skyscraper'))
     a=p.parse_args(); os.umask(0o077)
     require(1<=a.limit<=100000 and 1<=a.group_size<=30 and 1<=a.max_attempts<=10 and a.min_requests>=100,'Invalid limits')
+    require(not (a.new_only and a.retry_unmatched),'Conflicting selection policy')
+    require(bool(a.eligible_new)==bool(a.eligible_sha256),'Eligible IDs and SHA must be paired')
+    require(not a.eligible_new or (a.new_only and not a.dry_run),'Eligibility requires real new-only run')
+    eligible_ids=None
+    if a.eligible_new:
+        require(file_sha(a.eligible_new)==a.eligible_sha256,'Eligibility SHA mismatch')
+        ids=read_json(a.eligible_new)
+        require(isinstance(ids,list) and all(isinstance(x,str) and re.fullmatch(r'gc-[0-9a-f]{32}',x) for x in ids),'Invalid eligible IDs')
+        eligible_ids=set(ids)
     require(a.platform is None or PLATFORM.fullmatch(a.platform),'Invalid platform')
     base=a.base.resolve(strict=True); root=a.rom_root.resolve(strict=True); config=base/'gamingcloud.ini'
     require(os.path.ismount(root.parent),'GamingCloud mount absent (no fallback to ordinary local directory)')
@@ -328,6 +375,8 @@ def main():
         with sqlite3.connect(dbpath.as_uri()+'?mode=ro',uri=True) as db:
             sql="SELECT path,platform,attempts,last_error FROM jobs WHERE status='INCOMPLETE' AND attempts<?"
             args=[a.max_attempts]
+            if a.new_only:
+                sql="SELECT path,platform,attempts,last_error FROM jobs WHERE status='NEW' AND attempts=0 AND attempts<?"
             if a.retry_unmatched:
                 sql+=" AND last_error IN ('NOT_FOUND_OR_UNMATCHED','NO_VALID_EDITORIAL_RECORDS','GROUP_INTERRUPTED_OR_UNVERIFIED')"
             if a.platform:
@@ -342,6 +391,9 @@ def main():
             print('DATABASE_WRITE=NO')
             print('SCREENSCRAPER_REQUESTS=0')
         return
+    require(bool(a.ubuntu_mapping)==bool(a.mapping_sha256),'Provide mapping and SHA together')
+    require(a.ubuntu_mapping is not None,'Ubuntu Manager mapping required; MASTER is a consumer')
+    identity=mount_identity(root)
     conf=inspect_config(config); here=Path(__file__).resolve().parent
     planner=here/'gamingcloud-planner.py'; adapter=module(here/'prepare-skyscraper-editorial.py','r26_adapter')
     exporter=a.emu/'tools/prepare-retrobat-editorial.py'
@@ -359,12 +411,22 @@ def main():
         require(match and meaning in match.group(0).lower(),'Unverified CLI option '+flag)
     state=base/'state'; runs=state/'worker-runs'; private_dir(runs)
     lockfd=os.open(state/'worker.lock',os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
+    manager_fd=None
     try:
+        # Same fixed lease as the Manager's importer.
+        lease=home/'.config/masqelec/gaming-producer/qualification/import.lock'
+        manager_fd=os.open(lease,os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW,0o600)
+        info=os.fstat(manager_fd)
+        require(stat.S_ISREG(info.st_mode) and info.st_uid==os.geteuid()
+                and stat.S_IMODE(info.st_mode)==0o600 and info.st_nlink==1,'Unsafe Manager lease')
+        fcntl.flock(manager_fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
         fcntl.flock(lockfd,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        def current(dest): return fetch(a.master,dest,lockfd)
+        def current(dest):
+            require(mount_identity(root)==identity,'GamingCloud mount changed')
+            return ubuntu_mapping(a.ubuntu_mapping,a.mapping_sha256,dest)
         def reconcile(mpath):
             # Reuse the already validated N10-A planner rather than duplicating reconciliation.
-            run([sys.executable,planner,'--mapping',mpath,'--database',state/'editorial.sqlite3'],runs/'planner.log',lockfd,90)
+            run([sys.executable,planner,'--mapping',mpath,'--database',state/'editorial.sqlite3'],runs/'planner.log',(lockfd,manager_fd),90)
         initial=runs/'mapping-current.json'; mapping=current(initial); reconcile(initial)
         db=sqlite3.connect(state/'editorial.sqlite3'); init_db(db)
         with db:
@@ -375,7 +437,7 @@ def main():
             receipt=read_json(receipt_path)
             if receipt_policy_allowed(receipt.get('policy'),policy,legacy_policy):
                 apply_receipt(db,receipt_path.parent,receipt,mapping,policy,legacy_policy=legacy_policy)
-        selected=choose(db,a.platform,a.limit,a.max_attempts,policy,retry_unmatched=a.retry_unmatched)
+        selected=choose(db,a.platform,a.limit,a.max_attempts,policy,retry_unmatched=a.retry_unmatched,new_only=a.new_only,eligible_ids=eligible_ids)
         print('SELECTED='+str(len(selected)),flush=True)
         done=0; failed=0; incomplete=0
         while selected:
@@ -401,7 +463,7 @@ def main():
                 for d in (cache,gamelists,media): private_dir(d)
                 log=folder/'scrape.log'
                 print(f'SCRAPING={platform} GAMES={len(paths)} WORK={folder}',flush=True)
-                run([a.binary,'-c',config,'-p',platform,'-s','screenscraper','-i',root/platform,'-d',cache,'-g',gamelists,'-o',media,'-t','1',*[root.joinpath(*PurePosixPath(path).parts[1:]) for path in paths]],log,lockfd)
+                run([a.binary,'-c',config,'-p',platform,'-s','screenscraper','-i',root/platform,'-d',cache,'-g',gamelists,'-o',media,'-t','1',*[root.joinpath(*PurePosixPath(path).parts[1:]) for path in paths]],log,(lockfd,manager_fd))
                 after=current(folder/'mapping-after.json')
                 for identity,path,_,rev in eligible:
                     require(after['games'].get(path)==before['games'][path] and revision(root,path)==(rev,stamps[path]),'ROM or catalogue changed during scrape: '+path)
@@ -449,7 +511,7 @@ def main():
                 # but retain the authentic catalogue generation.
                 subset={**after,'games':{k:after['games'][k] for k in idx['games']}}
                 save(folder/'mapping-export.json',subset)
-                run([sys.executable,exporter,'--editorial',editorial,'--mapping',folder/'mapping-export.json','--output',folder/'c13'],folder/'export.log',lockfd,180)
+                run([sys.executable,exporter,'--editorial',editorial,'--mapping',folder/'mapping-export.json','--output',folder/'c13'],folder/'export.log',(lockfd,manager_fd),180)
                 rows=validate_delivery(folder/'c13',after,paths)
                 require(set(rows)=={after['games'][k]['gc_id'] for k in idx['games']},'C13 omitted game')
                 # Flush artifacts before the durable receipt can certify them.
@@ -483,7 +545,9 @@ def main():
         ok=bool(done) and not failed
         if not done and not failed and not selected: print('NO_ELIGIBLE_JOBS=YES')
         print('R26N10_CDE='+('PASS' if ok else 'REVIEW')); return 0 if ok else 2
-    finally: os.close(lockfd)
+    finally:
+        if manager_fd is not None: os.close(manager_fd)
+        os.close(lockfd)
 
 
 if __name__=='__main__':
